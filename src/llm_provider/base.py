@@ -1,5 +1,5 @@
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 
@@ -16,11 +16,24 @@ class Message:
 
 
 @dataclass
+class ToolCall:
+    """One tool_use block the model emitted (Anthropic function calling)."""
+    id: str
+    name: str
+    input: dict
+
+
+@dataclass
 class LLMResponse:
     content: str
     provider: str
     model: str
     usage: dict[str, int]
+    # --- tool use (optional; populated by complete_raw on providers that support it) ---
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    stop_reason: str | None = None             # "tool_use" | "end_turn" | ...
+    raw_blocks: list | None = None             # assistant content blocks, to append
+                                               # verbatim to the message history
 
 
 class LLMError(Exception):

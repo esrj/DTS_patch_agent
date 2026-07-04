@@ -3,13 +3,13 @@ from __future__ import annotations
 import os
 import json
 
-from .base import LLMProvider, LLMResponse, Message, Role, LLMError
+from .base import LLMProvider, LLMResponse, Message, Role, ToolCall, LLMError
 
 
 class AnthropicProvider(LLMProvider):
     """Anthropic Claude provider using the official anthropic SDK."""
 
-    DEFAULT_MODEL = "claude-sonnet-4-5"
+    DEFAULT_MODEL = "claude-opus-4-8"
 
     def __init__(self, api_key: str | None = None, model: str | None = None):
         self.api_key = api_key or os.getenv("ANTHROPIC_API_KEY", "")
@@ -29,7 +29,7 @@ class AnthropicProvider(LLMProvider):
         if not self.api_key:
             return False
         try:
-            import anthropic  # noqa: F401
+            import anthropic  # noqa: F401  (the SDK, not this module)
             return True
         except ImportError:
             return False
@@ -97,21 +97,16 @@ class AnthropicProvider(LLMProvider):
             else:
                 system_prompt = json_instruction
 
-        try:
-            kwargs = {
-                "model": selected_model,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "messages": chat_messages,
-            }
+        kwargs = {
+            "model": selected_model,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": chat_messages,
+        }
+        if system_prompt:
+            kwargs["system"] = system_prompt
 
-            if system_prompt:
-                kwargs["system"] = system_prompt
-
-            response = client.messages.create(**kwargs)
-
-        except Exception as exc:
-            raise LLMError(f"Anthropic API call failed: {exc}") from exc
+        response = self._create(client, kwargs)
 
         text = self._extract_text(response)
 
@@ -129,6 +124,103 @@ class AnthropicProvider(LLMProvider):
             model=selected_model,
             usage=usage,
         )
+
+    def complete_raw(
+        self,
+        *,
+        system: str | None = None,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        tool_choice: dict | None = None,
+        model: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 8192,
+    ) -> LLMResponse:
+        """Low-level call that speaks the native Anthropic message format.
+
+        Unlike `complete()`, `messages` is a list of raw Anthropic message dicts
+        (so `content` may be a string OR a list of content blocks, including
+        tool_use / tool_result). This is what the orchestrator's agentic loop
+        needs: the model may emit `tool_use` blocks, we run the tools, append
+        `tool_result` blocks, and call again — the whole transcript stays in the
+        native shape, never squeezed through Message(str).
+
+        Returns an LLMResponse whose:
+          - content      = concatenated text blocks (the model's prose this turn)
+          - tool_calls   = [ToolCall(id, name, input)] for each tool_use block
+          - stop_reason  = "tool_use" when the model wants a tool run, else "end_turn"
+          - raw_blocks   = the assistant content blocks to append verbatim to the
+                           history before sending tool_result back.
+        """
+        client = self._get_client()
+        selected_model = model or self.model_name
+
+        kwargs: dict = {
+            "model": selected_model,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": messages,
+        }
+        if system:
+            kwargs["system"] = system
+        if tools:
+            kwargs["tools"] = tools
+        if tool_choice:
+            kwargs["tool_choice"] = tool_choice
+
+        response = self._create(client, kwargs)
+
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        raw_blocks: list[dict] = []
+        for block in getattr(response, "content", []) or []:
+            btype = getattr(block, "type", None)
+            if btype == "text":
+                txt = getattr(block, "text", "") or ""
+                text_parts.append(txt)
+                raw_blocks.append({"type": "text", "text": txt})
+            elif btype == "tool_use":
+                tool_calls.append(ToolCall(
+                    id=block.id, name=block.name, input=dict(block.input or {})))
+                raw_blocks.append({
+                    "type": "tool_use", "id": block.id,
+                    "name": block.name, "input": dict(block.input or {})})
+
+        return LLMResponse(
+            content="".join(text_parts).strip(),
+            provider=self.name,
+            model=selected_model,
+            usage=self._extract_usage(response),
+            tool_calls=tool_calls,
+            stop_reason=getattr(response, "stop_reason", None),
+            raw_blocks=raw_blocks,
+        )
+
+    # Sampling knobs a model might reject ("X is deprecated/unsupported for this model").
+    _STRIPPABLE = ("temperature", "top_p", "top_k")
+
+    def _create(self, client, kwargs: dict):
+        """Call messages.create, progressively stripping any sampling param the
+        model rejects, then retrying.
+
+        Newer models (e.g. claude-opus-4-8) reject `temperature` outright with a
+        400 'temperature is deprecated for this model'. Rather than hard-code which
+        model accepts which knob, we drop the offending param named in the error
+        and retry — looping so that if a second param is then rejected it is
+        stripped too. We only ever remove params in `_STRIPPABLE`; any other error
+        is raised immediately, so a real failure is never masked.
+        """
+        attempt = dict(kwargs)
+        while True:
+            try:
+                return client.messages.create(**attempt)
+            except Exception as exc:
+                msg = str(exc).lower()
+                victim = next((p for p in self._STRIPPABLE
+                               if p in msg and p in attempt), None)
+                if victim is None:
+                    raise LLMError(f"Anthropic API call failed: {exc}") from exc
+                attempt.pop(victim)
 
     def _extract_text(self, response) -> str:
         parts: list[str] = []

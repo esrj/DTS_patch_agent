@@ -5,165 +5,22 @@
   - dts_property_bindings.json per-family non-pinctrl property template
 
 Everything is sourced from data/<board>/baseline/dts/ ; nothing is invented.
-Hardened (v2) after adversarial verification:
-  * real recursive DTS parser with offset-preserving comment stripping
-    (fixes the `PU`-from-block-comment corruption);
-  * GPIO-as-interrupt reservations (interrupt-parent=<&gpioX> + interrupts=<line>)
-    are now captured (fixes missing PD10 / PI13);
-  * consumer attribution falls back &ref -> node-name -> compatible (no more null);
-  * status awareness everywhere (active vs disabled consumer / instance);
-  * board_config captures ALL depth-1 override props (no narrow whitelist) +
-    immediate child slave devices + /delete-property directives;
-  * bindings include every pinmux family that has an override (even empty) and
-    surface SoC-definition structural props.
+The DTS parser now lives in the shared M1 module (src/patch_agent/m1_dts_parser);
+this tool only holds the extraction/aggregation logic on top of it.
 
 Run:  python3 tools/extract_board_data.py
 """
-import os, re, json
+import os, re, json, sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from patch_agent.m1_dts_parser import parse_dts, walk, family_of, gpio_pin, compat_primary
+from patch_agent.m1_dts_parser.parser import GPIO_REF
 
 BOARD = "stm32mp257f-ev1"
 ROOT = os.path.join(os.path.dirname(__file__), "..", "data", BOARD)
 DTS = os.path.join(ROOT, "baseline", "dts")
 BOARD_FILE = "stm32mp257f-ev1.dts"
 SOC_FILE = "stm32mp251.dtsi"          # where peripheral nodes are defined
-
-FAMILY_RULES = [
-    (r'^usart\d+$', 'usart'), (r'^uart\d+$', 'uart'), (r'^lpuart\d+$', 'lpuart'),
-    (r'^i2c\d+$', 'i2c'), (r'^i3c\d+$', 'i3c'),
-    (r'^spi\d+$', 'spi'), (r'^i2s\d+$', 'i2s'),
-    (r'^sdmmc\d+$', 'sdmmc'),
-    (r'^m_can\d+$', 'fdcan'), (r'^fdcan\d+$', 'fdcan'),
-    (r'^eth\d+$', 'eth'),
-    (r'^ommanager$', 'octospi'), (r'^ospi\d+$', 'octospi'), (r'^omi\d+$', 'octospi'),
-]
-def family_of(label):
-    if not label:
-        return None
-    l = label.lower()
-    for pat, fam in FAMILY_RULES:
-        if re.match(pat, l):
-            return fam
-    return None
-
-GPIO_REF = re.compile(r'&gpio([a-z]+)\s+(\d+)')
-def gpio_pin(bank, line):
-    return f"P{bank.upper()}{int(line)}"
-
-def compat_strings(raw):
-    """Parse a (possibly multi-string) `compatible` value into its strings."""
-    return re.findall(r'"([^"]+)"', raw or '')
-def compat_primary(raw):
-    s = compat_strings(raw)
-    return s[0] if s else None
-
-# --------------------------------------------------------------------------
-# DTS parser (offset-preserving so file:line provenance stays accurate)
-# --------------------------------------------------------------------------
-def strip_comments_preserve(s):
-    """Blank out /* */ and // comments and cpp directive lines, keeping every
-    newline so character offsets still map to the original line numbers."""
-    def blank(m):
-        return re.sub(r'[^\n]', ' ', m.group(0))
-    s = re.sub(r'/\*.*?\*/', blank, s, flags=re.S)
-    s = re.sub(r'//[^\n]*', blank, s)
-    s = re.sub(r'(?m)^\s*#\s*(include|define|if|ifdef|ifndef|else|elif|endif|undef|pragma|error|warning)\b.*$',
-               blank, s)
-    return s
-
-class Node:
-    __slots__ = ('header', 'label', 'ref', 'name', 'status', 'props', 'deletions',
-                 'children', 'line')
-    def __init__(self, header, line):
-        self.header = header
-        self.line = line
-        self.label = None
-        self.ref = None
-        self.name = header
-        self.status = None
-        self.props = {}        # key -> raw value (None for boolean flag)
-        self.deletions = []
-        self.children = []
-        m = re.match(r'(?:(\w+)\s*:\s*)?(.*)', header.strip())
-        if m:
-            self.label = m.group(1)
-            rest = m.group(2).strip()
-            if rest.startswith('&'):
-                self.ref = rest[1:].strip()
-                self.name = self.ref
-            else:
-                self.name = rest
-    @property
-    def ident(self):
-        if self.label: return self.label
-        if self.ref: return self.ref
-        if self.name and self.name not in ('/', ''): return self.name
-        c = compat_primary(self.props.get('compatible'))
-        return c.split(',')[-1] if c else None
-
-def parse_dts(text):
-    """Return list of top-level Node (root '/' and every &override)."""
-    text = strip_comments_preserve(text)
-    n = len(text)
-    line_of = lambda off: text.count('\n', 0, off) + 1
-
-    def parse_body(i):
-        nodes, props, dels = [], {}, []
-        buf_start = i
-        buf = ''
-        while i < n:
-            c = text[i]
-            if c == '}':
-                return nodes, props, dels, i + 1
-            if c == '{':
-                header = buf.strip()
-                # header text starts after buf's leading whitespace -> correct line
-                hdr_off = buf_start + (len(buf) - len(buf.lstrip()))
-                hdr_line = line_of(hdr_off)
-                child, ci = parse_node(header, hdr_line, i + 1)
-                nodes.append(child)
-                i = ci; buf = ''; buf_start = i
-                continue
-            if c == ';':
-                stmt = buf.strip()
-                if stmt:
-                    handle_stmt(stmt, props, dels)
-                i += 1; buf = ''; buf_start = i
-                continue
-            buf += c; i += 1
-        return nodes, props, dels, i
-
-    def parse_node(header, line, i):
-        children, props, dels, ci = parse_body(i)
-        node = Node(header, line)
-        node.props = props
-        node.deletions = dels
-        node.children = children
-        st = props.get('status')
-        if st is not None:
-            node.status = st.strip().strip('"')
-        return node, ci
-
-    def handle_stmt(stmt, props, dels):
-        if stmt.startswith('/delete-property/'):
-            dels.append(stmt[len('/delete-property/'):].strip())
-            return
-        if stmt.startswith('/delete-node/') or stmt.startswith('/'):
-            return  # other directives (/dts-v1/, /delete-node/, /memreserve/) ignored
-        if '=' in stmt:
-            k, v = stmt.split('=', 1)
-            props[k.strip()] = v.strip()
-        else:
-            props[stmt.strip()] = None
-
-    nodes, _, _, _ = parse_body(0)
-    return nodes
-
-def walk(nodes, parent_active=True):
-    """Yield (node, effective_active) depth-first."""
-    for nd in nodes:
-        active = parent_active and (nd.status != 'disabled')
-        yield nd, active
-        yield from walk(nd.children, active)
 
 # --------------------------------------------------------------------------
 # Extractor 1: gpio_pins

@@ -35,6 +35,7 @@ DTS_INCLUDE = DTS_DIR / "include"
 PERIPHERAL_NODE_ALIAS = DTS_GEN / "peripheral_node_alias.json"
 BOARD_CONFIG = DTS_GEN / "board_config.json"
 DTS_PROPERTY_BINDINGS = DTS_GEN / "dts_property_bindings.json"
+FIXED_CONNECTIONS = DTS_GEN / "fixed_connections.json"
 
 # ---- input plan ----------------------------------------------------------
 OUTPUT = REPO_ROOT / "output"
@@ -47,6 +48,10 @@ GENERATED_PATCH = OUTPUT_GEN / "generated.patch"
 STRUCTURED_EDITS = OUTPUT_GEN / "structured_edits.json"
 GENERATION_REPORT = OUTPUT_GEN / "generation_report.json"
 VALIDATION_REPORT = OUTPUT_GEN / "validation_report.json"
+DIFF_PLAN = OUTPUT_GEN / "diff_plan.json"
+LOCATOR_REPORT = OUTPUT_GEN / "locator_report.json"
+LLM_CACHE = OUTPUT_GEN / "llm_cache"
+FAILURE_REPORT = OUTPUT_GEN / "failure_report.json"
 
 # ---- tooling -------------------------------------------------------------
 DTC = "dtc"   # external; install via `brew install dtc`
